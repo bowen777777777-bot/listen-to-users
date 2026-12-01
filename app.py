@@ -71,6 +71,7 @@ def create_app(db_path=None, testing=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     initialize(path)
     app.config["DB_PATH"] = path
+    # 进程内同时只允许运行一个分析任务，批次的 running 状态同时写入 SQLite 供页面读取。
     work_lock = threading.Lock()
 
     def db():
@@ -202,6 +203,7 @@ def create_app(db_path=None, testing=False):
         fatal = ""
         try:
             with db() as conn:
+                # 重试只取待处理和失败的评论，保留已完成的分类及人工核实结果。
                 records = [dict(r) for r in conn.execute("SELECT * FROM comments WHERE batch_id=? AND status IN ('pending','failed') ORDER BY row_number", (batch_id,))]
             for offset in range(0, len(records), 5):
                 group = records[offset:offset + 5]
@@ -209,15 +211,18 @@ def create_app(db_path=None, testing=False):
                 group_start = time.monotonic()
                 try:
                     with db() as conn:
+                        # 逐组记录处理中状态，供进度查询和重启时定位中断的一组。
                         for r in group:
                             conn.execute("UPDATE comments SET status='analyzing',method=?,error='' WHERE id=?", (mode, r["id"]))
                     if mode == "llm":
                         with db() as conn:
+                            # 先取得写入权，再在同一事务内读取累计预留并登记本次 1 元预留。
                             conn.execute("BEGIN IMMEDIATE")
                             used = conn.execute("SELECT COALESCE(SUM(reserved),0) FROM calls").fetchone()[0]
                             if used + 1 > float(os.getenv("LLM_BUDGET_CNY", "50")):
                                 raise ValueError("已达到本地调用预算预留上限，请检查费用后再继续。")
                             call_id = conn.execute("INSERT INTO calls(batch_id,created,reserved,model) VALUES(?,?,1,?)", (batch_id, now(), os.getenv("LLM_MODEL", "deepseek-flash"))).lastrowid
+                        # 提交预留后再调用模型，等待网络响应期间 SQLite 可以继续处理读写。
                         values, tokens = call_model(group, os.environ["DEEPSEEK_API_KEY"], os.getenv("LLM_MODEL", "deepseek-flash"))
                         with db() as conn:
                             # 人民币估算按美元峰时单价及8元/美元假设计算，不是服务商账单。
@@ -226,6 +231,7 @@ def create_app(db_path=None, testing=False):
                     else:
                         values = {r["id"]: validate_result(rule_analyze(r), r) for r in group}
                     with db() as conn:
+                        # 同组分类统一提交，original 留给后续评测对照自动结果。
                         for r in group:
                             v = values[r["id"]]
                             conn.execute("UPDATE comments SET status='analyzed',method=?,topics=?,sentiment=?,severity=?,evidence=?,reason=?,original=?,error='',elapsed=? WHERE id=?",
@@ -236,6 +242,7 @@ def create_app(db_path=None, testing=False):
                         for r in group:
                             conn.execute("UPDATE comments SET status='failed',error=? WHERE id=?", (message, r["id"]))
                         if call_id:
+                            # 请求失败时仍保留预留，服务商可能已经收到并计费。
                             conn.execute("UPDATE calls SET status='failed' WHERE id=?", (call_id,))
                     # 服务异常后暂停，避免批量消耗额度。尚未开始的评论继续保持pending。
                     fatal = message
@@ -244,6 +251,7 @@ def create_app(db_path=None, testing=False):
             fatal = "任务中断，已完成的结果保留。请重试。"
         finally:
             with db() as conn:
+                # 整理仍在处理中的记录，使其可重试，并结束该批次的运行状态。
                 conn.execute("UPDATE comments SET status='failed',error='任务中断，可重试。' WHERE batch_id=? AND status='analyzing'", (batch_id,))
                 conn.execute("UPDATE batches SET running=0,message=? WHERE id=?", (fatal or "分析完成。请核实分类和优先级。", batch_id))
                 audit(conn, batch_id, "analysis", {"mode": mode, "seconds": round(time.monotonic() - started, 3), "error": fatal})
@@ -265,6 +273,7 @@ def create_app(db_path=None, testing=False):
                 if not conn.execute("SELECT 1 FROM comments WHERE batch_id=? AND status IN ('pending','failed')", (batch_id,)).fetchone():
                     raise ValueError("没有待处理评论。已完成的评论不会重复计费；切换分析方式请新建批次。")
                 conn.execute("UPDATE batches SET running=1,message='正在处理…',mode=? WHERE id=?", (mode, batch_id))
+            # 后台线程启动前已提交运行状态，HTTP 请求可以立即返回并由页面轮询。
             threading.Thread(target=run_analysis, args=(batch_id, mode), daemon=True).start()
         except Exception:
             work_lock.release()
@@ -275,6 +284,7 @@ def create_app(db_path=None, testing=False):
     def edit_comment(comment_id):
         body = request.get_json() or {}
         with db() as conn:
+            # 在同一写事务中检查批次运行状态、更新人工判断并记审计记录。
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM comments WHERE id=?", (comment_id,)).fetchone()
             if row is None:

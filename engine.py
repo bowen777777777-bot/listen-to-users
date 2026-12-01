@@ -79,6 +79,7 @@ def read_table(filename, blob):
         record = {k: str(cells[i]).strip() if i is not None and i < len(cells) and cells[i] is not None else ""
                   for k, i in columns.items()}
         content = record["content"]
+        # 用规范化文本识别同批重复，保留评论文本供人工回查和引用校验。
         normalized = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", content)).strip()
         kind = "blank" if not normalized else "invalid" if len(content) > 2000 else "duplicate" if normalized in seen else None
         if kind:
@@ -137,6 +138,7 @@ def validate_batch(payload, records):
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         raise ValueError("模型没有返回items数组。")
     items = payload["items"]
+    # 先核对返回编号，再逐条验证标签和原文引用，全部通过才将整组交给调用方。
     ids = [x.get("id") for x in items if isinstance(x, dict)]
     expected = {r["id"] for r in records}
     if len(ids) != len(records) or set(ids) != expected:
