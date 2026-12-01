@@ -1,0 +1,6 @@
+.venv/
+.packages/
+__pycache__/
+data/*.sqlite*
+.env
+build/
